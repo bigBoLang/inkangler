@@ -42,7 +42,7 @@ ELEMENTS: dict[str, Element] = {
         Element("song_ling",   52, 320, "渔歌令"),
         Element("priv_card",   52, 437, "特权卡"),
         Element("contest",     52, 552, "钓鱼大赛"),
-        Element("auto",        52, 730, "自动(齿轮) —— 自动钓鱼开关", hit=40),
+        Element("auto",        63, 673, "自动(齿轮) —— 自动钓鱼开关", hit=40),
 
         # 右侧竖排
         Element("shop",       502, 285, "渔具店"),

@@ -309,6 +309,25 @@ def _band_median_v(hsv: np.ndarray, geom: Geometry,
     return np.nan_to_num(med, nan=0.0)
 
 
+def _band_track_ok(hsv: np.ndarray, geom: Geometry) -> bool:
+    """不靠固定色相模板，用「轨带比外侧亮/暗」的径向对比判断轨道在不在。
+
+    钓鱼大赛（尤其水面偏青的渔场）里，半透明的轨道会染上背景色：
+    实测鲟鱼大赛的暗轨 H≈97（普通渔场 H≈110）、亮捕获区也被冲淡到 S≈100
+    （普通 150+），原来的颜色阈值整条认不出来，鱼就白白溜走。
+    但不管背景怎么变，轨道内沿（r≈140）总比外侧水面（r≈178）明显更亮或更暗；
+    背景只是一大片均匀的水，径向没有对比。要求这种「有对比」的弧连续 ≥60°，
+    且整条轨道样弧 ≥60°，这样空水面、售卖页（方块界面）都不会误判。
+    """
+    v_in = _band_median_v(hsv, geom, r_band=(138.0, 144.0))
+    v_out = _band_median_v(hsv, geom, r_band=(170.0, 186.0))
+    like = (np.abs(v_in - v_out) >= 25.0) & ((v_in < 170.0) | (v_in >= 222.0))
+    if int(like.sum()) < 60:
+        return False
+    span = _span_from_flags(like, gap=8)
+    return (span[1] - span[0]) >= 60
+
+
 def _prog_frac_profile(hsv: np.ndarray, geom: Geometry,
                        r_band: tuple[float, float] = PROG_R,
                        n_bins: int = 180) -> np.ndarray:
@@ -400,12 +419,15 @@ def analyze(img, geom: Geometry | None = None, fit: bool = False) -> FishingStat
 
     navy_span = _span_from_hist(_hist(m["navy"], geom))
 
+    band = _band_median_v(hsv, geom)
+
     track_mask = m["navy"] | m["zone"] | m["prog"]
     track_span = _span_from_hist(_hist(track_mask, geom))
     if track_span[1] - track_span[0] < 60:
-        return FishingState(present=False, geom=geom, navy_span=navy_span)
+        # 颜色模板对不上（大赛页轨道被背景染色），退回径向对比判断
+        if not _band_track_ok(hsv, geom):
+            return FishingState(present=False, geom=geom, navy_span=navy_span)
 
-    band = _band_median_v(hsv, geom)
     light = band >= ZONE_V
     if int((~light).sum()) < NAVY_MIN:
         return FishingState(present=False, geom=geom, navy_span=navy_span)

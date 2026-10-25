@@ -516,8 +516,12 @@ class App:
                     break
                 if at.result == "no-minigame":
                     no_minigame_streak += 1
+                    if no_minigame_streak == 1:
+                        self._log("补抛一次仍没等到小游戏：可能是鱼箱满了／没饵，"
+                                  "也可能是左侧「自动」开着（开着时点击会被它吃掉）")
                     if stop_full and mode == hook.MODE_FEED and no_minigame_streak >= 2:
-                        self._log("连续 %d 竿抛出去没反应，鱼箱可能满了（或没饵了），自动停止" % no_minigame_streak)
+                        self._log("连续 %d 竿抛出去没反应，鱼箱可能满了（或没饵了），自动停止"
+                                  % no_minigame_streak)
                         self.q.put(("status", "鱼箱满了，已停止"))
                         break
                 else:
@@ -568,7 +572,8 @@ class App:
                     d = data
                     if d.get("length") is not None:
                         act = {"sold": "直接卖掉", "kept": "留进鱼箱",
-                               "unknown": "没卖成"}.get(d.get("action", ""), d.get("action", ""))
+                               "scored": "大赛积分", "unknown": "没卖成"
+                               }.get(d.get("action", ""), d.get("action", ""))
                         self.last.set("最近：%.1fcm → %s" % (d["length"], act))
                     fps = d.get("fps") or 0
                     if fps:

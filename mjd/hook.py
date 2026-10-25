@@ -35,8 +35,20 @@ import numpy as np
 from . import arc, color, fish, length, ui, win
 
 DIAL = (int(ui.ELEMENTS["bait_count"].x), int(ui.ELEMENTS["bait_count"].y) + 10)
-DIM = 128.0          # 亮度低于此值说明有弹窗
+DIM = 128.0          # 老的绝对亮度阈值（只留作日志/兼容，判弹窗改用下面的暗像素占比）
 DIM_ROI = (300, 940, 20, 530)
+# 判「有弹窗盖着」不再看绝对亮度：不同渔场的背景亮度差很多（实测主界面 103~152），
+# 而结算弹窗会把整屏压暗。用「暗像素占比」就与场景无关了：
+# 实测弹窗 0.81~0.92，主界面/小游戏只有 0.11~0.16。
+DARK_ROI = (180, 940, 8, 544)
+DARK_LEVEL = 95
+DARK_FRAC = 0.45     # 暗像素超过这个比例 → 认定弹窗开着
+
+# 左侧「自动」齿轮（自动钓鱼开关）的取样框，以及判定「开着」的橙色像素占比。
+# 实测关闭时橙色占比 ≈0.18（齿轮是米白的），旁边那块木轮有 0.40，
+# 所以取样框必须卡在齿轮上，阈值也不能太低。
+AUTO_BOX = (658, 690, 44, 84)
+AUTO_ORANGE = 0.45
 
 # 结算弹窗判别：「恭喜获得」标题后面是暖金色光晕，「鱼溜走了」后面是蓝光。
 # 取标题那一带，比较 R 与 B 的平均值，两者差 +50 与 -55，分得极开。
@@ -67,6 +79,11 @@ CAST_LEVEL = 10      # 默认档位（鱼币模式用满力）
 # 已经开始了，空打两三帧判「鱼跑了」——而且这时候真正的鱼还没咬钩。
 # 所以抛竿后先静默这段时间，并且要求连续两帧都看到轨道才算真的开始。
 CAST_GRACE = 0.50
+# 抛竿后等咬钩：正常 1~15s。偶尔第一竿会因为点击被吞掉/鱼没咬而落空，
+# 补抛一次比直接判「鱼箱满了」更稳。等着的时候如果冒出弹窗（鱼箱满/没饵/
+# 公告），先关掉再补抛一次；两次都不行才算这一轮失败。
+WAIT_MINIGAME = 16.0
+WAIT_RETRY = 10.0
 
 # ---- 两种模式
 # feed : 喂鱼 —— 只在「长度 > 阈值」时点「原价出售」，小的留进鱼箱
@@ -74,10 +91,14 @@ CAST_GRACE = 0.50
 MODE_FEED = "feed"
 MODE_COINS = "coins"
 MIN_LEN = 65.0       # 喂鱼模式的长度阈值（cm）
-SELL_WAIT_MAX = 12.0  # 结算窗里最多花多久去点「原价出售」
+SELL_WAIT_MAX = 5.0  # 结算窗里最多花多久去点「原价出售」
 # 公告横幅偶尔会整条盖住「原价出售」。这时按已知坐标盲点一次（单按钮在正中，
 # 新纪录双按钮时在左半边），点完再确认画面确实回到钓鱼主界面。
 BLIND_BTN = ((280, 591), (189, 591))
+# 大赛／活动结算窗只有「积分+N」「额外奖励」「点击任意区域关闭」，
+# 没有「原价出售」。找这么久还没有就当作特殊结算窗，直接关掉，
+# 不要再空等到 SELL_WAIT_MAX 然后报错。
+NO_SELL_GIVEUP = 4.0
 
 
 def decide(mode: str, val: float | None, tier: str | None,
@@ -96,6 +117,26 @@ def decide(mode: str, val: float | None, tier: str | None,
     if val > min_len:
         return True, "> %.0f" % min_len
     return False, "≤ %.0f" % min_len
+
+
+def vote_length(reads: list[float]) -> float | None:
+    """多帧读数里挑出可信的那个。
+
+    弹窗淡入时第一帧可能只画了半个数（`62.0` 只看到 `6`）。几帧里出现两次
+    相同读数就采信它；全都不一致时退而用最后一帧（画得最全）。
+    """
+    if not reads:
+        return None
+    counts: dict[float, int] = {}
+    for v in reads:
+        k = round(v, 1)
+        counts[k] = counts.get(k, 0) + 1
+    top = max(counts.values())
+    if top >= 2:
+        for v in reversed(reads):
+            if counts[round(v, 1)] == top:
+                return v
+    return reads[-1]
 
 # ---- 前馈（把鱼的「规律」用起来）
 # 实测：鱼的角速度基本恒定（右 ~+25°/s、左 ~-35°/s，快的到 ±47），到轨道两端才折返。
@@ -196,19 +237,54 @@ def brightness(img) -> float:
     return float(a[DIM_ROI[0]:DIM_ROI[1], DIM_ROI[2]:DIM_ROI[3]].mean())
 
 
-# 钓鱼主界面判别：转盘下方那块木头（没有文字，颜色很稳定，实测 (95,66,48)）。
-# 用它区分「主界面 / 小游戏」和「跑到别的页面去了」——用比值而不是绝对亮度，
-# 这样白天/黄昏场景整体亮度变化也不影响。
+def dark_frac(img) -> float:
+    """整块画面里「暗像素」的比例。弹窗把它压到 0.8 以上，钓鱼界面只有 0.1 出头。"""
+    a = np.asarray(img.convert("L"), dtype=np.float32)
+    y0, y1, x0, x1 = DARK_ROI
+    roi = a[y0:y1, x0:x1]
+    return float((roi < DARK_LEVEL).mean())
+
+
+def dialog_open(img) -> bool:
+    """有没有结算/提示弹窗盖着画面。与渔场背景亮暗无关。"""
+    return dark_frac(img) >= DARK_FRAC
+
+
+# 钓鱼主界面判别。
+# 老判据：转盘下方那块木头（没有文字，颜色很稳定，实测 (95,66,48)）。
+# 但紫霞渔场（以及可能还有别的场景）脚下是**石头台子**，木头判据直接失效，
+# 于是 run_once 以为「不在钓鱼界面」→ 整轮被跳过，表现就是「切渔场后不钓了」。
+# 所以再加一条与场景无关的判据：中间那个木纹转盘（UI 元素，各渔场都一样）。
 MAIN_ROI = (860, 880, 250, 290)
+DIAL_BOX = (720, 830, 215, 340)      # 转盘内圈（木纹 + 鱼饵数量牌）
+
+
+def _mean_rgb(a: np.ndarray, box) -> tuple[float, float, float]:
+    y0, y1, x0, x1 = box
+    p = a[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0)
+    return float(p[0]), float(p[1]), float(p[2])
+
+
+def _deck_wood(a: np.ndarray) -> bool:
+    r, g, b = _mean_rgb(a, MAIN_ROI)
+    return (r > 60 and 1.25 < r / max(g, 1.0) < 1.65
+            and 1.2 < g / max(b, 1.0) < 1.6 and r - b > 25)
+
+
+def _dial_wood(a: np.ndarray) -> bool:
+    """转盘内圈是暖棕色木纹：各渔场实测 r≈133~140, g≈102~109, b≈72~81。
+
+    上界卡在 180/150/90：天赋页那块金色转盘（r≈220, g≈182）看着也像「暖色」，
+    但它不是钓鱼界面，别让它混进来。
+    """
+    r, g, b = _mean_rgb(a, DIAL_BOX)
+    return (90 < r < 180 and g < 150 and 1.10 < r / max(g, 1.0) < 1.50
+            and r - b > 35 and g - b > 15)
 
 
 def main_screen(img) -> bool:
     a = np.asarray(img.convert("RGB"), dtype=np.float32)
-    y0, y1, x0, x1 = MAIN_ROI
-    p = a[y0:y1, x0:x1].reshape(-1, 3).mean(axis=0)
-    r, g, b = float(p[0]), float(p[1]), float(p[2])
-    return (r > 60 and 1.25 < r / max(g, 1.0) < 1.65
-            and 1.2 < g / max(b, 1.0) < 1.6 and r - b > 25)
+    return _deck_wood(a) or _dial_wood(a)
 
 
 def classify_dialog(img) -> str:
@@ -224,6 +300,7 @@ class Observation:
     t: float
     present: bool
     bright: float
+    dim: bool = False           # 有弹窗盖着（暗像素判据）
     zone: tuple[float, float] = (0.0, 0.0)
     prog: float = 0.0
     fish: float | None = None
@@ -250,7 +327,7 @@ class Attempt:
     result: str = ""          # 'caught' | 'escaped' | 'gone' | 'no-minigame' | 'timeout'
     note: str = ""
     length: float | None = None   # 结算窗里读到的鱼长（cm）
-    action: str = ""              # 'sold' | 'kept' | 'unknown'
+    action: str = ""              # 'sold' | 'kept' | 'scored' | 'unknown'
 
 
 class HookBot:
@@ -316,36 +393,32 @@ class HookBot:
         self.t_find: list[float] = []
         self.t_gap: list[float] = []
         self.t_last = 0.0
+        self.wait_dim = False     # wait_minigame 是不是因为弹窗（鱼箱满/没饵）才结束
 
     def _disable_auto_fishing(self) -> None:
-        """确保游戏内置「自动钓鱼」开关是关闭的。
-        开启时会和手动 PostMessage 点击冲突，导致抛竿后完全没反应。
-        自动按钮位置 (63, 728)：橙色=开，灰色=关。
-        注意：该按钮可能不响应 PostMessage，需用户手动关闭。
+        """看一眼游戏内置「自动钓鱼」开关是不是开着。
+
+        开着的时候游戏自己抛竿/自己遛鱼，我们 PostMessage 的点击会被它吃掉，
+        表现就是「抛竿完全没反应」。这个按钮**不响应** PostMessage（试过单击、
+        长按都不行），所以这里只做检测和提示，不盲点——盲点只会点到旁边的木轮上。
+
+        位置：左侧竖排最下面那个齿轮（552x991 坐标约 (63, 673)），
+        开 = 橙色，关 = 米白/灰。
         """
         if not self.act:
             return
         try:
             img = self.grab()
-            import numpy as np
-            a = np.asarray(img)
-            patch = a[720:740, 45:70]
-            r, g = patch[..., 0].mean(), patch[..., 1].mean()
-            if r > 120 and r - g > 10:
-                self.log("  ⚠ 检测到「自动钓鱼」开启（橙色），尝试关闭…")
-                self.pi.click(63, 728)
-                time.sleep(0.8)
-                img2 = self.grab()
-                a2 = np.asarray(img2)
-                patch2 = a2[720:740, 45:70]
-                r2, g2 = patch2[..., 0].mean(), patch2[..., 1].mean()
-                if r2 - g2 <= 10 or r2 <= 120:
-                    self.log("  ✅ 自动钓鱼已关闭")
-                else:
-                    self.log("  ❌ PostMessage 无法关闭该按钮（游戏限制）")
-                    self.log("  🔴 ⚠ 必须手动点一下游戏里的「自动」齿轮图标关掉它，否则抛竿完全没反应！")
+            a = np.asarray(img.convert("RGB")).astype(np.int16)
+            y0, y1, x0, x1 = AUTO_BOX
+            p = a[y0:y1, x0:x1]
+            r, g, b = p[..., 0], p[..., 1], p[..., 2]
+            orange = ((r > 150) & (r - g > 45) & (r - b > 70)).mean()
+            if float(orange) >= AUTO_ORANGE:
+                self.log("  [注意] 左侧「自动」按钮是橙色（自动钓鱼开着）：它会让抛竿没反应")
+                self.log("  请手动点一下游戏里的「自动」把它关掉，程序这边点不动它")
             else:
-                self.log("  ✅ 自动钓鱼已是关闭状态")
+                self.log("  「自动」是关闭状态（正常）")
         except Exception as e:
             self.log(f"  检查自动钓鱼出错：{e}")
 
@@ -364,7 +437,8 @@ class HookBot:
         t = time.time()
         st = arc.analyze(img)
         t2 = time.perf_counter()
-        o = Observation(t=t, present=st.present, bright=brightness(img), geom=st.geom)
+        o = Observation(t=t, present=st.present, bright=brightness(img),
+                        dim=dialog_open(img), geom=st.geom)
         if st.present:
             o.zone = st.zone_span
             o.prog = st.prog_frac
@@ -423,7 +497,7 @@ class HookBot:
         n = 0
         for _ in range(tries):
             img = self.grab()
-            if brightness(img) >= DIM:
+            if not dialog_open(img):
                 break
             self.click(*DIALOG_CLICK)
             n += 1
@@ -437,7 +511,7 @@ class HookBot:
         self.pi.up(*DIAL)
         self.down = False
 
-    def wait_minigame(self, timeout: float = 16.0, verbose: bool = True,
+    def wait_minigame(self, timeout: float = WAIT_MINIGAME, verbose: bool = True,
                       grace: float = 0.0) -> Observation | None:
         """等轨道出现。咬钩时间 1~15s 都可能，所以等久一点。
 
@@ -449,11 +523,13 @@ class HookBot:
         t0 = time.time()
         last = 0.0
         gate = 0
+        self.wait_dim = False
         while time.time() - t0 < timeout:
             if self._stopping():
                 return None
             o, img = self.observe()
-            if o.bright < DIM:
+            if o.dim:
+                self.wait_dim = True
                 return None            # 出弹窗了（鱼箱满 / 没饵）
             if time.time() - t0 < grace:
                 time.sleep(0.05)
@@ -556,7 +632,7 @@ class HookBot:
                     " PRED" if pred else "",
                     (" FULL" if full >= 2 else "") + (" IN" if o.covered else "")))
 
-            if o.bright < DIM:
+            if o.dim:
                 at.result = "dialog"
                 break
             if not o.present:
@@ -581,7 +657,7 @@ class HookBot:
         dark = 0
         while time.time() - t0 < wait:
             img = self.grab()
-            if brightness(img) < DIM:
+            if dialog_open(img):
                 dark += 1
                 if dark >= 2:
                     if self.dialog_dir is not None:
@@ -596,7 +672,7 @@ class HookBot:
         n = 0
         for _ in range(tries):
             img = self.grab()
-            if brightness(img) >= DIM:
+            if not dialog_open(img):
                 return n
             self.click(*DIALOG_CLICK)
             n += 1
@@ -615,18 +691,29 @@ class HookBot:
         text = ""
         tier = None
         cinfo: dict = {}
-        # 弹窗是淡入的，第一帧可能还没把字/颜色画全，给它 1.5s 重读几次
-        for _ in range(4):
+        # 弹窗是淡入的，第一帧可能还没把字/颜色画全。所以多读几帧，
+        # 读到「同一个数两次」才采信——只读一帧时，淡入中途的半行字会读成别的长度。
+        reads: list[float] = []
+        last_img = None
+        for _ in range(5):
             img = self.grab()
-            if brightness(img) >= DIM:
+            last_img = img
+            if not dialog_open(img):
                 break
-            if val is None:
-                val, text, _ = length.read_length_detail(img)
+            v, t, _ = length.read_length_detail(img)
+            if t:
+                text = t
+            if v is not None:
+                reads.append(v)
             if tier is None:
                 tier, cinfo = color.read_color(img)
-            if val is not None and tier is not None:
+            if len(reads) >= 2 and abs(reads[-1] - reads[-2]) <= 0.05:
                 break
-            time.sleep(0.4)
+            time.sleep(0.35)
+        val = vote_length(reads)
+        if verbose and len(set(reads)) > 1:
+            self.log("  长度读数不一致 %s，取 %s" % (
+                "/".join("%.1f" % v for v in reads), "?" if val is None else "%.1f" % val))
 
         want_sell, why = decide(self.mode, val, tier, self.sell_colors, self.min_len)
 
@@ -637,6 +724,18 @@ class HookBot:
                 why, "直接卖掉" if want_sell else "留进鱼箱"))
 
         if not want_sell:
+            # 大赛/活动结算窗没有「原价出售」，鱼也不会进鱼箱；关掉就是。
+            # 这里只是把动作标对，免得日志里说「留进鱼箱」误导人。
+            # 弹窗淡入时按钮可能还没画出来，隔半秒再看一帧确认。
+            no_btn = last_img is not None and length.find_sell_btn(last_img) is None
+            if no_btn:
+                time.sleep(0.4)
+                img = self.grab()
+                no_btn = dialog_open(img) and length.find_sell_btn(img) is None
+            if no_btn:
+                self.log("  结算窗没有「原价出售」（大赛/活动奖励），直接关掉")
+                self.dismiss()
+                return val, "scored"
             self.dismiss()
             return val, "kept"
 
@@ -644,7 +743,7 @@ class HookBot:
         blind = 0
         while time.time() - t0 < SELL_WAIT_MAX:
             img = self.grab()
-            if brightness(img) >= DIM:
+            if not dialog_open(img):
                 ok = main_screen(img)
                 if ok:
                     return val, "sold"
@@ -653,10 +752,16 @@ class HookBot:
             btn = length.find_sell_btn(img)
             if btn is not None:
                 self.click(*btn)
-            elif time.time() - t0 > 1.5 and blind < len(BLIND_BTN):
+            elif time.time() - t0 > 1.2 and blind < len(BLIND_BTN):
                 # 按钮被公告横幅盖住了：按坐标盲点，点完看弹窗关没关
                 self.click(*BLIND_BTN[blind])
                 blind += 1
+            elif time.time() - t0 >= NO_SELL_GIVEUP:
+                # 大赛/活动结算窗只有「积分+N」「额外奖励」「点击任意区域关闭」，
+                # 没有可点的出售按钮。等下去只是空耗，直接关掉继续下一竿。
+                self.log("  这个结算窗没有「原价出售」（大赛/活动奖励），直接关掉")
+                self.dismiss()
+                return val, "scored"
             time.sleep(0.5)
         self.log("  !! 一直没找到「原价出售」，只好关掉（这条留在鱼箱里）")
         self.dismiss()
@@ -714,14 +819,32 @@ class HookBot:
             if verbose:
                 self.log("  小游戏还在，直接接管")
         else:
-            self.cast()
-            if verbose:
-                self.log("  抛竿 %.2fs（力度 %d/10）" % (self.cast_secs, self.cast_level))
-            o = self.wait_minigame(grace=CAST_GRACE)
-            if self._stopping():
-                at = Attempt(n=n, result="stopped")
-                self.release()
-                return at
+            o = None
+            for attempt in range(2):
+                self.cast()
+                if verbose:
+                    self.log("  抛竿 %.2fs（力度 %d/10）%s" % (
+                        self.cast_secs, self.cast_level, "（补抛）" if attempt else ""))
+                o = self.wait_minigame(
+                    grace=CAST_GRACE,
+                    timeout=WAIT_MINIGAME if attempt == 0 else WAIT_RETRY)
+                if self._stopping():
+                    at = Attempt(n=n, result="stopped")
+                    self.release()
+                    return at
+                if o is not None:
+                    break
+                # 没等到轨道：可能这一竿的点击被吞了，也可能等着的时候冒出弹窗
+                # （鱼箱满 / 没饵 / 公告）。弹窗先关掉，再补抛一竿确认。
+                if self.wait_dim:
+                    self.dismiss()
+                if attempt:
+                    break
+                if not main_screen(self.grab()):
+                    break
+                if verbose:
+                    self.log("  没等到轨道，补抛一竿再看")
+                time.sleep(0.4)
             if o is None:
                 at = Attempt(n=n, result="no-minigame")
                 self.release()
@@ -749,7 +872,7 @@ class HookBot:
             back = False
             for _ in range(6):
                 o = self.observe()[0]
-                if o.bright < DIM:
+                if o.dim:
                     break            # 出结算弹窗了，走正常流程
                 if o.present:
                     back = True
