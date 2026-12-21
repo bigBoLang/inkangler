@@ -27,7 +27,7 @@ class LocalDriver:
     name = "本地"
 
     def __init__(self) -> None:
-        self.w = win.find_window(TITLE)
+        self.w = win.find_game_window(TITLE)
         self.pi = win.PostInput(self.w)
 
     def grab(self) -> np.ndarray:
@@ -60,7 +60,7 @@ class RemoteDriver:
 
 
 def make_driver(verbose: bool = True) -> Driver:
-    w = win.find_window(TITLE)
+    w = win.find_game_window(TITLE)
     blocked = win.input_blocked(w)
     if not blocked:
         return LocalDriver()

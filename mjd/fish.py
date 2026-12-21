@@ -71,7 +71,7 @@ def find_fish(img, geom: arc.Geometry | None = None,
             return []
         geom = st.geom
 
-    x0, y0, x1, y1 = arc.ROI
+    x0, y0, x1, y1 = arc.roi()
     sub = rgb[y0:y1, x0:x1]
     hsv = cv2.cvtColor(sub, cv2.COLOR_RGB2HSV)
     s_max = kw.get("s_max", S_MAX)
@@ -180,7 +180,7 @@ def find_fish_template(img, geom: arc.Geometry | None = None,
             for deg in np.arange(0.0, 360.0, step):
                 tpls.append((_rotate(v, float(deg)), float(deg), flip))
 
-    x0, y0, x1, y1 = arc.ROI
+    x0, y0, x1, y1 = arc.roi()
     sub = np.ascontiguousarray(rgb[y0:y1, x0:x1])
     sh, sw = sub.shape[:2]
     hits: list[FishHit] = []

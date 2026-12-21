@@ -21,3 +21,6 @@ _t/
 
 # ---- 早期 Pages 方案的残留（已作废，改用 Pages Functions）----
 cfsite/
+
+# 本机 GitHub token，绝对不能提交
+token.txt

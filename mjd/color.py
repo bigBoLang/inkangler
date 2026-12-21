@@ -34,6 +34,19 @@ import numpy as np
 # 鱼名那一行（归一化到 552x991 的截图坐标）
 NAME_BAND = (268, 300, 210, 345)
 
+# 两套界面布局：微信小程序（原标定）/ 雷电模拟器安卓版（弹窗整体上移，
+# 鱼名那一行也跟着上移；具体 y 等用雷电版真实结算弹窗帧校准）。
+LAYOUTS: dict[str, dict] = {
+    "wechat": {"name_band": NAME_BAND},
+    # 雷电安卓版结算弹窗整体上移：实测鱼名行在 y 232~254（微信版 274~297）
+    "ldplayer": {"name_band": (228, 260, 205, 350)},
+}
+
+
+def layout(kind: str | None = None) -> dict:
+    from . import win
+    return LAYOUTS.get(kind or win.game_kind(), LAYOUTS["wechat"])
+
 # 内部代号 -> 界面上的中文（按界面顺序：红、黄、紫、蓝、绿、灰）
 TIERS = ("red", "yellow", "purple", "blue", "green", "gray")
 NAME = {"red": "红", "yellow": "黄", "green": "绿",
@@ -67,14 +80,15 @@ def hue_to_tier(h: float) -> str:
     return "gray"
 
 
-def read_color(img) -> tuple[str | None, dict]:
+def read_color(img, lay: dict | None = None) -> tuple[str | None, dict]:
     """返回 (颜色代号, 调试信息)。
 
     读不出来（弹窗还没画完 / 构图不对）时返回 (None, 信息)，调用方应当重试，
     不要当成灰色——灰色是一个合法的判断结果。
     """
+    lay = lay or layout()
     a = rgb_of(img)
-    y0, y1, x0, x1 = NAME_BAND
+    y0, y1, x0, x1 = lay["name_band"]
     if a.shape[0] < y1 or a.shape[1] < x1:
         return None, {"why": "图太小"}
 

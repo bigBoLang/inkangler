@@ -33,6 +33,31 @@ PHI_LO, PHI_HI = -6.0, 184.0  # 轨道只在这个角度范围内，之外的一
 REF_SIZE = (552, 991)
 REF_GEOM = (277.0, 764.7, 110.0, 156.0)
 
+# 两套界面布局：微信小程序（原标定）/ 雷电模拟器安卓版。
+# 安卓版画面没有小程序标题栏，转盘/轨道在底部、位置与微信版几乎一致，
+# 但参数仍分开存，方便用雷电版真实小游戏帧校准。
+LAYOUTS: dict[str, dict] = {
+    "wechat": {"roi": ROI, "ref_geom": REF_GEOM},
+    # 雷电模拟器安卓版：实测（2026-12-21，云梦渔场 172 帧）轨道比微信版整体高约 18px，
+    # 圆心 (274.0, 746.5)（微信版 277.0, 764.7），半径基本一致（进度环实测 r≈117，
+    # 与微信版相同；内环/主带略小 2~4px，r_in/r_out 取 107/153）。
+    # 用这套几何：172/172 帧认到轨道，168/172 帧找到鱼（旧几何只有 4/15）。
+    "ldplayer": {"roi": ROI, "ref_geom": (274.0, 746.5, 107.0, 153.0)},
+}
+
+
+def layout(kind: str | None = None) -> dict:
+    from . import win
+    return LAYOUTS.get(kind or win.game_kind(), LAYOUTS["wechat"])
+
+
+def roi(kind: str | None = None) -> tuple[int, int, int, int]:
+    return tuple(layout(kind)["roi"])
+
+
+def ref_geom(kind: str | None = None) -> tuple[float, float, float, float]:
+    return tuple(layout(kind)["ref_geom"])
+
 # ---- 颜色范围（HSV，OpenCV: H 0-179, S/V 0-255），由实拍采样得到
 NAVY_LO, NAVY_HI = (104, 135, 95), (122, 190, 170)   # 深藏青轨道
 ZONE_LO, ZONE_HI = (96, 145, 200), (110, 235, 255)   # 亮青色捕获区（只作粗参考）
@@ -44,6 +69,13 @@ BAND_R = (131.0, 152.0)
 ZONE_V = 180.0     # 亮度阈值：藏青 V≈126，捕获区 V≈245，分得很开
 ZONE_GAP = 13      # 允许被鱼/宝箱图标遮住的最大角度（度）
 NAVY_MIN = 40      # 至少要这么多度的藏青才认为在遛鱼
+# 轨道环本身的张角判据（度）。紫霞渔场实测：对局中 59~105°，非对局一律 0°，
+# 分得很开。用它兜底，见 analyze() 里的说明。
+TRACK_NAVY_DEG = 40.0
+# 橙色进度环的张角判据（度）。侠客渔场实测：遛鱼途中 112~126°，非对局一律
+# 18~20°（那是转盘中心鱼饵牌的橙色漏进环里），结算弹窗 0°，分得很开。
+# 藏青环在快钓上时会缩到 28~39°（轨道被吃短），所以必须有这条兜底。
+PROG_SPAN_DEG = 60.0
 TRACK_DEG = 176.0  # 轨道总长（φ 从 0 到右端），用作进度百分比的分母
 
 # 进度环（金色圆环，实为进度条）的采样参数。
@@ -96,7 +128,7 @@ def to_rgb(img) -> np.ndarray:
 def masks(img_rgb) -> dict[str, np.ndarray]:
     """ROI 内的颜色掩码（ROI 局部坐标）。"""
     rgb = to_rgb(img_rgb)
-    x0, y0, x1, y1 = ROI
+    x0, y0, x1, y1 = roi()
     hsv = cv2.cvtColor(rgb[y0:y1, x0:x1], cv2.COLOR_RGB2HSV)
     return {
         "navy": cv2.inRange(hsv, NAVY_LO, NAVY_HI) > 0,
@@ -134,7 +166,7 @@ def fit_geometry(m: dict[str, np.ndarray]) -> Geometry | None:
     这里改成先扫描出「外沿」这条干净的圆弧（从上往下扫、从两侧往中间扫），
     再对这条弧做代数拟合，条件数好得多。
     """
-    x0, y0, x1, y1 = ROI
+    x0, y0, x1, y1 = roi()
     band = (m["navy"] | m["zone"] | m["prog"]).astype(np.uint8)
     band = cv2.morphologyEx(band, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)).astype(bool)
     if band.sum() < 800:
@@ -230,7 +262,7 @@ def _runs_1d(hit: np.ndarray, ang: np.ndarray) -> list[tuple[float, float]]:
 def _hist(mask: np.ndarray, geom: Geometry, n_bins: int = 360,
           r_pad: float = 10.0) -> np.ndarray:
     """掩码在轨道环带内的 φ 直方图（1° 一格，只统计 φ∈[PHI_LO, PHI_HI]）。"""
-    x0, y0, _, _ = ROI
+    x0, y0, _, _ = roi()
     ys, xs = np.nonzero(mask)
     hist = np.zeros(n_bins, int)
     if len(xs) == 0:
@@ -265,6 +297,17 @@ def _span_from_hist(hist: np.ndarray, n_bins: int = 360,
         return (0.0, 0.0)
     s, e = runs[0]
     return (_norm(s), _norm(e))
+
+
+def _span_width(span: tuple[float, float]) -> float:
+    """区间张角（度）。`_span_from_hist` 返回的是 (−180,180] 里的两个端点，
+    跨过 ±180 时右端会是负数，直接 `b - a` 会得到负宽度（实测算出 −356），
+    把「轨道存在」的门误判掉。这里按绕回处理。"""
+    a, b = float(span[0]), float(span[1])
+    if a == 0.0 and b == 0.0:
+        return 0.0
+    w = b - a
+    return w + 360.0 if w < 0 else w
 
 
 def _len_from_zero(hist: np.ndarray, n_bins: int = 360,
@@ -325,7 +368,7 @@ def _band_track_ok(hsv: np.ndarray, geom: Geometry) -> bool:
     if int(like.sum()) < 60:
         return False
     span = _span_from_flags(like, gap=8)
-    return (span[1] - span[0]) >= 60
+    return _span_width(span) >= 60
 
 
 def _prog_frac_profile(hsv: np.ndarray, geom: Geometry,
@@ -399,7 +442,7 @@ def _span_from_flags(hit: np.ndarray, gap: float = ZONE_GAP,
 
 def default_geometry(shape: tuple[int, ...] | None = None) -> Geometry:
     """参考窗口下就是标定好的常量；窗口尺寸不同时按比例缩放。"""
-    cx, cy, r_in, r_out = REF_GEOM
+    cx, cy, r_in, r_out = ref_geom()
     if shape is not None and len(shape) >= 2:
         h, w = shape[0], shape[1]
         if w and h and (w, h) != REF_SIZE:
@@ -423,7 +466,15 @@ def analyze(img, geom: Geometry | None = None, fit: bool = False) -> FishingStat
 
     track_mask = m["navy"] | m["zone"] | m["prog"]
     track_span = _span_from_hist(_hist(track_mask, geom))
-    if track_span[1] - track_span[0] < 60:
+    # 这道门原本只看 track_span：可「亮青色捕获区」的模板会被渔场背景染色 ——
+    # 紫霞/侠客渔场的天空水面本身就是亮青色（实测 zone 掩码 5.6~7.4 万像素，
+    # 比轨道环大一个数量级），track_span 于是被算成 0 或绕回成负宽度，
+    # 只能退回会逐帧抖的 _band_track_ok，表现就是遛鱼途中 present 闪断
+    # → 连续 3 帧就 gone / 等不到轨道 → no-minigame。
+    # 藏青环和橙色进度环都是轨道 UI 自己的颜色，跟背景无关，任一够宽就认定在遛鱼。
+    prog_span = _span_from_hist(_hist(m["prog"], geom))
+    if (_span_width(track_span) < 60 and _span_width(navy_span) < TRACK_NAVY_DEG
+            and _span_width(prog_span) < PROG_SPAN_DEG):
         # 颜色模板对不上（大赛页轨道被背景染色），退回径向对比判断
         if not _band_track_ok(hsv, geom):
             return FishingState(present=False, geom=geom, navy_span=navy_span)

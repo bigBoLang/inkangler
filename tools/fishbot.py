@@ -79,11 +79,13 @@ def main() -> int:
     if not _check_license():
         return 3
 
-    w = win.find_window("墨迹大侠")
+    w = win.find_game_window("墨迹大侠")
+    # 雷电安卓版的结算弹窗和微信版布局不同，存到单独目录，别混进微信版的训练图里
+    dlg_dir = ROOT / "shots" / "dialogs" / ("ld_live" if w.kind == "ldplayer" else "live")
     try:
         bot = hook.HookBot(act=not a.dry, kp=a.kp, cast_secs=a.cast,
                            keep_frames=a.frames, max_secs=a.max,
-                           dialog_dir=ROOT / "shots" / "dialogs" / "live",
+                           dialog_dir=dlg_dir,
                            lead=a.lead, feedforward=not a.no_ff,
                            jump_guard=a.jump_guard,
                            cast_level=level, cast_max=a.cast_max,
@@ -158,7 +160,18 @@ def main() -> int:
             break
         elif at.result == "no-minigame":
             stuck += 1
-            if a.mode == hook.MODE_COINS and stuck in (3, 6):
+            if at.box_full:
+                # 画面飘过「鱼箱空间不足」，是确定的 —— 以前要连抛 3 竿（≈80s）才敢试卖
+                print("  鱼箱满了（画面提示「鱼箱空间不足」）")
+                if sell_every:
+                    nb = seller.run()
+                    print(f"  卖了 {nb} 批，接着钓")
+                    since_sell = 0
+                    stuck = 0
+                else:
+                    print("  没开自动卖鱼，收工 —— 箱子满着，再抛只是每竿白等 20 多秒")
+                    break
+            elif a.mode == hook.MODE_COINS and stuck in (3, 6):
                 print("  连续进不了小游戏，先卖一轮鱼再试")
                 seller.run()
             elif stuck >= 9:

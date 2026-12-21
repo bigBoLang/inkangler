@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -48,6 +50,7 @@ ROOT = _app_dir()
 # 配置/截图/新对话框存哪儿：脚本版放项目的 shots/，exe 版放同目录的「墨迹大侠_数据」
 DATA = (ROOT / "墨迹大侠_数据") if getattr(sys, "frozen", False) else (ROOT / "shots")
 SETTINGS = DATA / "ui_settings.json"
+LOGDIR = DATA / "logs"
 
 MODE_TEXT = {hook.MODE_FEED: "喂鱼", hook.MODE_COINS: "鱼币"}
 MODE_DEFAULT_LEVEL = {hook.MODE_FEED: 3, hook.MODE_COINS: 10}
@@ -91,6 +94,16 @@ class App:
         self.n_ok = self.n_sold = self.n_kept = 0
         self.n_round = 0
 
+        # 日志只写文件，不在界面里滚（界面留个「打开日志」入口就行）
+        try:
+            LOGDIR.mkdir(parents=True, exist_ok=True)
+            self.logpath = LOGDIR / ("run_%s.log" % time.strftime("%Y%m%d_%H%M%S"))
+            self._logf = open(self.logpath, "w", encoding="utf-8", buffering=1)
+        except Exception:                      # 目录不可写就退到临时目录
+            self.logpath = Path(tempfile.gettempdir()) / "inkangler_run.log"
+            self._logf = open(self.logpath, "w", encoding="utf-8", buffering=1)
+        self._loglock = threading.Lock()
+
         cfg = dict(DEFAULT)
         if SETTINGS.exists():
             try:
@@ -126,8 +139,8 @@ class App:
         r.title("%s  v%s%s" % (
             APP_NAME, VERSION,
             "  [管理员]" if ctypes.windll.shell32.IsUserAnAdmin() else "  [普通权限]"))
-        r.geometry("620x820")
-        r.minsize(580, 700)
+        r.geometry("620x660")
+        r.minsize(580, 620)
         f = ("Microsoft YaHei UI", 10)
         style = ttk.Style()
         try:
@@ -268,16 +281,14 @@ class App:
         ttk.Label(top, foreground="#9a5050", justify="left", wraplength=520,
                   text="作者：%s　·　%s" % (AUTHOR, NOTICE)).pack(fill="x", pady=(0, 4))
 
-        # 日志
-        box4 = ttk.LabelFrame(r, text=" 日志 ")
-        box4.pack(fill="both", expand=True, padx=12, pady=(0, 12))
-        self.txt = tk.Text(box4, height=14, wrap="none", font=("Consolas", 9),
-                           background="#111", foreground="#ddd", insertbackground="#ddd")
-        sb = ttk.Scrollbar(box4, orient="vertical", command=self.txt.yview)
-        self.txt.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.txt.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=6)
-        self.txt.configure(state="disabled")
+        # 日志：不在窗口里显示，直接写到文件；这里只留路径和「打开」按钮
+        row_log = ttk.Frame(top)
+        row_log.pack(fill="x", pady=(2, 10))
+        ttk.Label(row_log, foreground="#7a8296", justify="left", wraplength=430,
+                  text="日志：%s" % self.logpath).pack(side="left", fill="x",
+                                                     expand=True)
+        ttk.Button(row_log, text="打开日志", width=9,
+                   command=self._open_log).pack(side="right")
         if self.auth:
             self._log(self.auth)
         self._log("%s v%s · %s" % (APP_NAME, VERSION,
@@ -313,7 +324,19 @@ class App:
         self._save_later()
 
     def _log(self, msg: str) -> None:
-        self.q.put(("log", msg))
+        """写日志文件。工作线程也会调，所以带锁；逐行 flush，崩了也能看到最后一行。"""
+        line = "[%s] %s" % (time.strftime("%H:%M:%S"), msg)
+        try:
+            with self._loglock:
+                self._logf.write(line + "\n")
+        except Exception:
+            pass
+
+    def _open_log(self) -> None:
+        try:
+            os.startfile(str(self.logpath))
+        except Exception as e:
+            messagebox.showerror("打不开日志", "%s\n\n%s" % (self.logpath, e))
 
     def _save_later(self) -> None:
         self.root.after(400, self._save)
@@ -340,9 +363,11 @@ class App:
         if self.worker and self.worker.is_alive():
             return
         try:
-            win.find_window("墨迹大侠")
+            w = win.find_game_window("墨迹大侠")
+            self._log("找到游戏窗口：%s" % (
+                "雷电模拟器（安卓版）" if w.kind == "ldplayer" else "微信小程序"))
         except Exception as e:
-            messagebox.showerror("找不到游戏窗口", "没找到「墨迹大侠」窗口。\n先把微信小程序打开、停在钓鱼界面。\n\n%s" % e)
+            messagebox.showerror("找不到游戏窗口", "没找到「墨迹大侠」游戏窗口。\n先把微信小程序（或雷电模拟器里的安卓版）打开、停在钓鱼界面。\n\n%s" % e)
             return
         self.stop_evt.clear()
         self.n_ok = self.n_sold = self.n_kept = self.n_round = 0
@@ -410,7 +435,7 @@ class App:
                  font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=16, pady=(2, 0))
 
         tips = ("使用提示\n"
-                "1. 微信里打开游戏，停在钓鱼界面，再点「开始」。\n"
+                "1. 微信小程序或雷电模拟器里打开游戏，停在钓鱼界面，再点「开始」。\n"
                 "2. 运行中不抢鼠标、不抢焦点，可以照常用电脑。\n"
                 "3. 点了没反应 / 截图全黑 → 用「管理员重启」。\n"
                 "4. 「喂鱼」只卖超过阈值的鱼，短的留进鱼箱。\n"
@@ -444,7 +469,7 @@ class App:
 
         def job():
             try:
-                w = win.find_window("墨迹大侠")
+                w = win.find_game_window("墨迹大侠")
                 n = sell.Seller(w, act=True, log=self._log).run()
                 self._log("卖完：%d 批" % n)
             except Exception as e:
@@ -456,7 +481,7 @@ class App:
 
     def _run(self) -> None:
         try:
-            w = win.find_window("墨迹大侠")
+            w = win.find_game_window("墨迹大侠")
             reason = win.input_blocked(w)
             if reason:
                 self._log(reason)
@@ -516,8 +541,22 @@ class App:
                     break
                 if at.result == "no-minigame":
                     no_minigame_streak += 1
-                    if no_minigame_streak == 1:
-                        self._log("补抛一次仍没等到小游戏：可能是鱼箱满了／没饵，"
+                    if at.box_full:
+                        # 画面飘过「鱼箱空间不足」，是确定的，不用连抛两竿去猜
+                        self._log("鱼箱满了（画面提示「鱼箱空间不足」）")
+                        if every:
+                            self.q.put(("status", "鱼箱满了，先卖鱼…"))
+                            nb = seller.run()
+                            self._log("卖鱼箱：%d 批，接着钓" % nb)
+                            since = 0
+                            no_minigame_streak = 0
+                        else:
+                            self._log("没开自动卖鱼，先停下 —— 箱子满着，"
+                                      "再抛也只是每竿白等 20 多秒")
+                            self.q.put(("status", "鱼箱满了，已停止"))
+                            break
+                    elif no_minigame_streak == 1:
+                        self._log("补抛一次仍没等到小游戏：可能是没饵／咬钩太慢，"
                                   "也可能是左侧「自动」开着（开着时点击会被它吃掉）")
                     if stop_full and mode == hook.MODE_FEED and no_minigame_streak >= 2:
                         self._log("连续 %d 竿抛出去没反应，鱼箱可能满了（或没饵了），自动停止"
@@ -557,9 +596,7 @@ class App:
         try:
             for _ in range(200):
                 kind, data = self.q.get_nowait()
-                if kind == "log":
-                    self._append(str(data))
-                elif kind == "status":
+                if kind == "status":
                     self.status.set(str(data))
                 elif kind == "counters":
                     self._refresh_counters()
@@ -584,21 +621,16 @@ class App:
             pass
         self.root.after(120, self._poll)
 
-    def _append(self, line: str) -> None:
-        self.txt.configure(state="normal")
-        self.txt.insert("end", line + "\n")
-        # 只留最后 600 行，免得跑一晚上把内存撑爆
-        n = int(self.txt.index("end-1c").split(".")[0])
-        if n > 620:
-            self.txt.delete("1.0", "%d.0" % (n - 600))
-        self.txt.see("end")
-        self.txt.configure(state="disabled")
-
     def _on_close(self) -> None:
         self._save()
         if self.worker and self.worker.is_alive():
             self.stop_evt.set()
             self.worker.join(timeout=3.0)
+        try:
+            with self._loglock:
+                self._logf.close()
+        except Exception:
+            pass
         self.root.destroy()
 
 

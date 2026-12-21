@@ -71,6 +71,7 @@ class WindowInfo:
     pid: int
     rect: tuple[int, int, int, int]  # 含不可见边框，left, top, right, bottom
     frame: tuple[int, int, int, int]  # 可见区域（DWM 扩展边框），屏幕绝对坐标
+    kind: str = "wechat"             # "wechat" = 微信小程序；"ldplayer" = 雷电模拟器安卓版
 
     @property
     def frame_size(self) -> tuple[int, int]:
@@ -172,6 +173,131 @@ def find_window(title: str, exact: bool = False) -> WindowInfo:
             return w
     raise LookupError(f"没找到窗口: {title!r}；当前可见窗口: "
                       f"{[w.title for w in wins]}")
+
+
+# ---------------------------------------------------------------- 游戏窗口（微信 / 雷电）
+
+# 两种跑法：
+#   wechat  微信小程序版（原来的目标）：顶层窗口标题「墨迹大侠」，Chromium 渲染子窗口
+#   ldplayer 雷电模拟器里的安卓版：顶层窗口类 LDPlayerMainFrame，真正的画面和输入都在
+#           它的子窗口 RenderWindow（TheRender）里。抓图用 PrintWindow、点击用
+#           给 RenderWindow PostMessage，和微信版走的是同一套（实测可用）。
+LDPLAYER_CLASS = "LDPlayerMainFrame"
+LDPLAYER_RENDER_CLASS = "RenderWindow"
+LDPLAYER_GAME_PACKAGE = "com.xkmwx.szhy.game"     # 墨迹大侠 安卓包名
+
+_active_kind = "wechat"
+
+
+def game_kind() -> str:
+    """当前游戏窗口的类型：'wechat' 或 'ldplayer'。各模块据此选界面布局。"""
+    return _active_kind
+
+
+def set_game_kind(kind: str) -> None:
+    global _active_kind
+    _active_kind = kind
+
+
+def _own_pid() -> int:
+    return int(kernel32.GetCurrentProcessId())
+
+
+def _exe_basename(pid: int) -> str:
+    return _exe_name(pid).replace("/", "\\").rsplit("\\", 1)[-1].lower()
+
+
+def find_wechat_game(title: str = "墨迹大侠") -> WindowInfo | None:
+    """找微信小程序版的游戏窗口。
+
+    必须排除本程序自己的窗口：配套界面标题是「墨迹大侠 · 自动钓鱼」，
+    同样带「墨迹大侠」，不排除的话会抓到自己、点自己。
+    """
+    own = _own_pid()
+    exact = None
+    loose = None
+    for w in list_windows():
+        if w.pid == own or w.class_name == "TkTopLevel":
+            continue
+        if "自动钓鱼" in w.title:
+            continue
+        if w.title == title:
+            exact = exact or w
+            continue
+        if title in w.title and loose is None:
+            if _exe_basename(w.pid) in ("wechatappex.exe", "weixin.exe"):
+                loose = w
+    return exact or loose
+
+
+def find_ldplayer_windows() -> list[WindowInfo]:
+    """所有正在运行的雷电模拟器，返回各自的渲染子窗口（RenderWindow）。
+
+    WindowInfo.hwnd 是 RenderWindow 的句柄（抓图和 PostMessage 都发给它），
+    title 仍是顶层「雷电模拟器」的标题（方便判断实例名）。
+    """
+    tops: list[int] = []
+    EnumProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def cb(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, buf, 256)
+            if buf.value == LDPLAYER_CLASS:
+                tops.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(EnumProc(cb), 0)
+    out: list[WindowInfo] = []
+    for top in tops:
+        render = find_descendant(top, (LDPLAYER_RENDER_CLASS,))
+        if not render or not user32.IsWindowVisible(render):
+            continue
+        r = wt.RECT()
+        if not user32.GetWindowRect(render, ctypes.byref(r)):
+            continue
+        if r.right - r.left <= 1 or r.bottom - r.top <= 1:
+            continue
+        tbuf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(top, tbuf, 256)
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(top, ctypes.byref(pid))
+        out.append(WindowInfo(
+            hwnd=int(render), title=tbuf.value, class_name=LDPLAYER_RENDER_CLASS,
+            pid=pid.value, rect=(r.left, r.top, r.right, r.bottom),
+            frame=extended_frame(render), kind="ldplayer"))
+    return out
+
+
+def find_ldplayer_game(title: str = "墨迹大侠") -> WindowInfo | None:
+    """找雷电模拟器里跑着游戏的实例。
+
+    有多个实例时：实例标题带游戏名的优先，否则取第一个。实例名默认是
+    「雷电模拟器」，可以在多开器里改名成「墨迹大侠」来指定。
+    """
+    wins = find_ldplayer_windows()
+    if not wins:
+        return None
+    for w in wins:
+        if title and title in w.title:
+            return w
+    return wins[0]
+
+
+def find_game_window(title: str = "墨迹大侠") -> WindowInfo:
+    """找正在跑游戏的窗口：微信小程序优先，没有再找雷电模拟器里的安卓版。
+
+    找到后记住类型（win.game_kind()），各模块据此选对应的界面布局。
+    """
+    w = find_wechat_game(title)
+    if w is None:
+        w = find_ldplayer_game(title)
+    if w is None:
+        raise LookupError(
+            f"没找到「{title}」游戏窗口：微信小程序没开，雷电模拟器也没在运行"
+            f"（或没装这个游戏）。")
+    set_game_kind(w.kind)
+    return w
 
 
 # ---------------------------------------------------------------- 截图
@@ -536,15 +662,18 @@ class PostInput:
 # ---------------------------------------------------------------- 前台 / 坐标换算
 
 SW_RESTORE = 9
+GA_ROOT = 2
 
 
 def focus(win: WindowInfo) -> bool:
     """把窗口切到前台并确保不最小化。返回是否成功拿到前台。"""
     hwnd = win.hwnd
-    if user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, SW_RESTORE)
+    # 雷电模拟器抓的是子窗口 RenderWindow，切前台要切它的顶层窗口
+    root = user32.GetAncestor(wt.HWND(hwnd), GA_ROOT) or hwnd
+    if user32.IsIconic(root):
+        user32.ShowWindow(root, SW_RESTORE)
     fg = user32.GetForegroundWindow()
-    if fg == hwnd:
+    if fg in (hwnd, root):
         return True
     # 抢前台：临时把自己的输入线程挂到当前前台线程上
     cur_tid = kernel32.GetCurrentThreadId()
@@ -553,13 +682,13 @@ def focus(win: WindowInfo) -> bool:
     if tgt_tid and tgt_tid != cur_tid:
         attached = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
     try:
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
+        user32.BringWindowToTop(root)
+        user32.SetForegroundWindow(root)
     finally:
         if attached:
             user32.AttachThreadInput(cur_tid, tgt_tid, False)
     time.sleep(0.15)
-    return user32.GetForegroundWindow() == hwnd
+    return user32.GetForegroundWindow() in (hwnd, root)
 
 
 def image_to_screen(win: WindowInfo, x: int, y: int) -> tuple[int, int]:
